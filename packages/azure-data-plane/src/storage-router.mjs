@@ -139,17 +139,135 @@ async function readBody(req) {
   return Buffer.concat(chunks);
 }
 
+// Emulator limits, not Azure limits: block blob contents live in process memory.
+export const storageLimits = {
+  servicePropertiesBytes: 64 * 1024,
+  blockListBytes: 8 * 1024 ** 2,
+  blockListEntries: 50000,
+  blockBytes: 32 * 1024 ** 2,
+  blobBytes: 256 * 1024 ** 2,
+  uncommittedBlocksPerBlob: 100000,
+  uncommittedBytesPerAccount: 256 * 1024 ** 2,
+  uncommittedBlockAgeMs: 7 * 24 * 60 * 60 * 1000,
+};
+// Each uncommitted block counts as at least this much, so tiny blocks cannot grow the block index without bound.
+const minimumBlockCharge = 1024;
+
+// The request body, or null when it is larger than `limit`. An oversized body is discarded, not buffered.
+async function readLimitedBody(req, limit) {
+  if (Number(req.headers['content-length']) > limit) { req.resume(); return null; }
+  const chunks = []; let bytes = 0;
+  for await (const chunk of req) { bytes += chunk.length; if (bytes <= limit) chunks.push(chunk); else chunks.length = 0; }
+  return bytes > limit ? null : Buffer.concat(chunks);
+}
+
+// The document without surrounding white space and XML declaration, or null when the declaration is not closed.
+function xmlDocument(text) {
+  const body = text.trim();
+  if (!body.startsWith('<?xml')) return body;
+  const end = body.indexOf('?>');
+  return end === -1 ? null : body.slice(end + 2).trimStart();
+}
+
+// The content of the first `name` element, found with plain scans so the cost stays linear in the input.
+function xmlElement(source, name) {
+  let from = 0;
+  for (;;) {
+    const open = source.indexOf(`<${name}`, from);
+    if (open === -1) return undefined;
+    from = open + name.length + 1;
+    const next = source[from];
+    if (next !== '>' && !/\s/.test(next ?? '')) continue;
+    const end = source.indexOf('>', from);
+    const close = end === -1 ? -1 : source.indexOf(`</${name}>`, end + 1);
+    return close === -1 ? undefined : source.slice(end + 1, close);
+  }
+}
+
+// Reads the logging settings of a Set Blob Service Properties document. Elements left out keep their value, as on Azure.
+// Returns { unsupported } for a setting this service does not apply, so nothing is accepted and then ignored.
+export function parseBlobServiceProperties(text) {
+  const element = xmlElement, document = xmlDocument(text);
+  if (document === null) return null;
+  const root = element(document, 'StorageServiceProperties');
+  if (root === undefined && !/^<StorageServiceProperties\s*\/>$/.test(document)) return null;
+  const body = root ?? '';
+  for (const name of ['HourMetrics', 'MinuteMetrics', 'DeleteRetentionPolicy', 'StaticWebsite']) {
+    if (/<Enabled>\s*true\s*<\/Enabled>/i.test(element(body, name) ?? '')) return { unsupported: name };
+  }
+  if ((element(body, 'Cors') ?? '').trim()) return { unsupported: 'Cors' };
+  if (element(body, 'DefaultServiceVersion') !== undefined) return { unsupported: 'DefaultServiceVersion' };
+  const section = element(body, 'Logging');
+  if (section === undefined) return {};
+  const logging = { version: element(section, 'Version')?.trim() };
+  if (!/^[12]\.0$/.test(logging.version ?? '')) return null;
+  for (const name of ['Read', 'Write', 'Delete']) {
+    const value = element(section, name)?.trim().toLowerCase();
+    if (!['true', 'false'].includes(value)) return null;
+    logging[name.toLowerCase()] = value === 'true';
+  }
+  const retention = element(section, 'RetentionPolicy');
+  if (retention === undefined) return null;
+  if (/<Enabled>\s*true\s*<\/Enabled>/i.test(retention)) {
+    const days = Number(element(retention, 'Days'));
+    if (!Number.isInteger(days) || days < 1 || days > 365) return null;
+    logging.retentionDays = days;
+  }
+  return { logging };
+}
+
+function validBlockId(value) {
+  if (value.length > 88 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value) || value.length % 4 !== 0) return false;
+  const bytes = Buffer.from(value, 'base64');
+  return bytes.length >= 1 && bytes.length <= 64 && bytes.toString('base64') === value;
+}
+
+// The entries of a Put Block List document, in order: [{ source: 'Committed' | 'Uncommitted' | 'Latest', id }].
+// Returns null for a malformed document and { tooLong: true } past the entry limit.
+export function parseBlockList(text, maxEntries = storageLimits.blockListEntries) {
+  const document = xmlDocument(text);
+  if (document === null) return null;
+  if (/^<BlockList\s*\/>$/.test(document)) return [];
+  if (!document.startsWith('<BlockList>') || !document.endsWith('</BlockList>') || document.length < 23) return null;
+  const end = document.length - 12, entry = /\s*<(Committed|Uncommitted|Latest)>([^<]*)<\/\1>/y, entries = [];
+  entry.lastIndex = 11;
+  while (entry.lastIndex < end) {
+    const at = entry.lastIndex, match = entry.exec(document);
+    if (!match || at + match[0].length > end) {
+      // Only white space may follow the last entry.
+      return document.slice(at, end).trim() ? null : entries;
+    }
+    const id = match[2].trim();
+    if (!validBlockId(id)) return null;
+    if (entries.length >= maxEntries) return { tooLong: true };
+    entries.push({ source: match[1], id });
+  }
+  return entries;
+}
+
+// Blob HTTP properties a writer sets with x-ms-blob-* headers, keyed by the response header that returns them.
+function blobHttpHeaders(headers) {
+  const stored = {};
+  for (const name of ['content-md5', 'content-encoding', 'content-language', 'cache-control', 'content-disposition']) {
+    const value = headers[`x-ms-blob-${name}`];
+    if (value !== undefined && value !== '') stored[name] = String(value);
+  }
+  return stored;
+}
+
 function lower(value) {
   return String(value ?? '').toLowerCase();
 }
 
 // Get Service Properties for a service nobody has configured: logging, metrics, CORS, soft delete and static website all off.
-// Set Service Properties is not implemented, so the document never changes.
-function serviceProperties(service) {
+// Only the Blob service accepts Set Service Properties, and only its logging settings change.
+function serviceProperties(service, logging = {}) {
   const off = '<RetentionPolicy><Enabled>false</Enabled></RetentionPolicy>';
+  const flag = name => `<${name}>${logging[name.toLowerCase()] === true}</${name}>`;
+  const retention = Number.isInteger(logging.retentionDays) ? `<RetentionPolicy><Enabled>true</Enabled><Days>${logging.retentionDays}</Days></RetentionPolicy>` : off;
   const metrics = name => `<${name}><Version>1.0</Version><Enabled>false</Enabled>${off}</${name}>`;
   return '<?xml version="1.0" encoding="utf-8"?><StorageServiceProperties>'
-    + `<Logging><Version>1.0</Version><Read>false</Read><Write>false</Write><Delete>false</Delete>${off}</Logging>`
+    + `<Logging><Version>${logging.version ?? '1.0'}</Version>${flag('Read')}${flag('Write')}${flag('Delete')}${retention}</Logging>`
     + `${metrics('HourMetrics')}${metrics('MinuteMetrics')}<Cors />`
     + (service === 'blob' ? '<DeleteRetentionPolicy><Enabled>false</Enabled><AllowPermanentDelete>false</AllowPermanentDelete></DeleteRetentionPolicy><StaticWebsite><Enabled>false</Enabled></StaticWebsite>' : '')
     + '</StorageServiceProperties>';
@@ -286,6 +404,11 @@ export class StorageDataPlaneRouter {
     this.observeQueueTiming = observeQueueTiming;
     this.queueTimingSequence = 0;
     this.accounts = new Map();
+    // Uncommitted blocks by account record: { blobs: Map(blob key, { blocks: Map(block ID, body), touched }), bytes, swept }.
+    // They are not saved with the account contents.
+    this.stagedBlocks = new WeakMap();
+    this.limits = { ...storageLimits };
+    this.now = Date.now;
     this.queueDeleteTracker = new QueueDeleteStaleReadTracker();
     this.authorizeToken = storageTokenAuthorizer({ store, trusts: tokenTrusts });
     this.store = store;
@@ -328,6 +451,24 @@ export class StorageDataPlaneRouter {
     return this.accounts.get(lower(accountName)) ?? null;
   }
 
+  discardStagedBlocks(account, key) {
+    const state = this.stagedBlocks.get(account), staged = state?.blobs.get(key);
+    if (!staged) return;
+    for (const body of staged.blocks.values()) state.bytes -= Math.max(body.length, minimumBlockCharge);
+    state.blobs.delete(key);
+  }
+
+  // Azure discards uncommitted blocks a week after the last block was staged; here that happens on the next block request.
+  expireStagedBlocks(account, key) {
+    const state = this.stagedBlocks.get(account);
+    if (!state) return;
+    const now = this.now(), expired = staged => staged && now - staged.touched > this.limits.uncommittedBlockAgeMs;
+    if (expired(state.blobs.get(key))) this.discardStagedBlocks(account, key);
+    if (now - state.swept < 60000) return;
+    state.swept = now;
+    for (const [other, staged] of state.blobs) if (expired(staged)) this.discardStagedBlocks(account, other);
+  }
+
   searchBlobs({ accountName, resourceId, containerName }) {
     const account = this.account(accountName);
     if (lower(account?.resourceId) !== lower(resourceId) || !account?.containers.has(lower(containerName))) return null;
@@ -343,8 +484,8 @@ export class StorageDataPlaneRouter {
 
   registerStorageAccount({ accountName, accountKey, resourceId, allowSharedKeyAccess }) {
     const key = lower(accountName);
-    const existing = this.accounts.get(key);
-    this.accounts.set(key, {
+    const existing = this.accounts.get(key), staged = this.stagedBlocks.get(existing ?? {});
+    const record = {
       accountName,
       accountKey,
       resourceId: resourceId ?? existing?.resourceId,
@@ -353,10 +494,13 @@ export class StorageDataPlaneRouter {
       blobs: existing?.blobs ?? new Map(),
       blobVersions: existing?.blobVersions ?? new Map(),
       versioningEnabled: existing?.versioningEnabled ?? false,
+      blobLogging: existing?.blobLogging ?? {},
       versionClock: existing?.versionClock ?? 0n,
       queues: existing?.queues ?? new Map(),
       tables: existing?.tables ?? new Map(),
-    });
+    };
+    this.accounts.set(key, record);
+    if (staged) this.stagedBlocks.set(record, staged);
   }
 
   unregisterStorageAccount(accountName) {
@@ -453,6 +597,10 @@ export class StorageDataPlaneRouter {
     }
     for (const key of account.blobVersions.keys()) {
       if (key.startsWith(`${lower(containerName)}\0`)) account.blobVersions.delete(key);
+    }
+    // A container created again under this name must not commit blocks staged before it was deleted.
+    for (const key of [...(this.stagedBlocks.get(account)?.blobs.keys() ?? [])]) {
+      if (key.startsWith(`${lower(containerName)}\0`)) this.discardStagedBlocks(account, key);
     }
   }
 
@@ -583,7 +731,20 @@ export class StorageDataPlaneRouter {
         return send(res, 200, listed.body, { 'content-type': 'application/xml', 'x-ms-request-id': requestId, 'x-ms-version': req.headers['x-ms-version'] ?? '2023-11-03' });
       }
       if (segments.length === 0 && req.method === 'GET' && url.searchParams.get('comp') === 'properties' && url.searchParams.get('restype') === 'service') {
-        return send(res, 200, serviceProperties('blob'), { 'content-type': 'application/xml', 'x-ms-request-id': requestId, 'x-ms-version': req.headers['x-ms-version'] ?? '2023-11-03', date: nowUtc() });
+        return send(res, 200, serviceProperties('blob', account.blobLogging), { 'content-type': 'application/xml', 'x-ms-request-id': requestId, 'x-ms-version': req.headers['x-ms-version'] ?? '2023-11-03', date: nowUtc() });
+      }
+      if (segments.length === 0 && req.method === 'PUT' && url.searchParams.get('comp') === 'properties' && url.searchParams.get('restype') === 'service') {
+        const document = await readLimitedBody(req, this.limits.servicePropertiesBytes);
+        if (!document) return sendXmlError(res, 413, 'RequestBodyTooLarge', 'The request body is too large and exceeds the maximum permissible limit.', requestId);
+        const parsed = parseBlobServiceProperties(document.toString('utf8'));
+        if (!parsed) return sendXmlError(res, 400, 'InvalidXmlDocument', 'XML specified is not syntactically valid.', requestId);
+        if (parsed.unsupported) return sendXmlError(res, 501, 'NotImplemented', `Setting ${parsed.unsupported} in the Blob service properties is not implemented.`, requestId);
+        if (parsed.logging) {
+          account.blobLogging = parsed.logging;
+          // Azure creates the log container with the first logging setting. No log blobs are written here.
+          if ((parsed.logging.read || parsed.logging.write || parsed.logging.delete) && !account.containers.has('$logs')) this.registerContainer({ accountName, containerName: '$logs' });
+        }
+        return send(res, 202, '', { 'x-ms-request-id': requestId, 'x-ms-version': req.headers['x-ms-version'] ?? '2023-11-03', date: nowUtc() });
       }
       if (segments.length < 2) return sendXmlError(res, 501, 'NotImplemented', 'This Blob service operation is not implemented.', requestId);
       const container = account.containers.get(lower(containerName));
@@ -617,6 +778,67 @@ export class StorageDataPlaneRouter {
           ...versionHeaders(existingBlob, true),
           'x-ms-request-id': requestId, 'x-ms-version': '2023-11-03', date: nowUtc() });
       }
+      if (req.method === 'PUT' && (comp === 'block' || comp === 'blocklist')) {
+        if (['x-ms-encryption-scope', 'x-ms-encryption-key', 'x-ms-encryption-key-sha256'].some(name => req.headers[name])) return sendXmlError(res, 501, 'NotImplemented', 'Customer-provided blob encryption is not implemented.', requestId);
+        const blockId = url.searchParams.get('blockid') ?? '';
+        if (comp === 'block' && !validBlockId(blockId)) return sendXmlError(res, 400, 'InvalidQueryParameterValue', 'The blockid parameter is not a valid Base64 block ID of at most 64 bytes.', requestId);
+        const tooLarge = message => sendXmlError(res, 413, 'RequestBodyTooLarge', message, requestId);
+        const body = await readLimitedBody(req, comp === 'block' ? this.limits.blockBytes : this.limits.blockListBytes);
+        if (!body) return tooLarge('The request body is too large and exceeds the maximum permissible limit.');
+        // The body may arrive slowly while another writer or lease holder acts.
+        if (account.containers.get(lower(containerName)) !== container) return sendXmlError(res, 404, 'ContainerNotFound', 'The specified container does not exist.', requestId);
+        existingBlob = account.blobs.get(key);
+        const currentError = (comp === 'blocklist' && blobConditions(existingBlob, req.headers, req.method)) || leaseGuard(existingBlob, req.headers, 'Blob', true);
+        if (currentError) return sendXmlError(res, currentError.status, currentError.code, currentError.message, requestId);
+        this.expireStagedBlocks(account, key);
+        const common = { 'x-ms-request-id': requestId, 'x-ms-version': '2023-11-03', 'x-ms-request-server-encrypted': 'true', date: nowUtc() };
+        if (comp === 'block') {
+          if (!this.stagedBlocks.has(account)) this.stagedBlocks.set(account, { blobs: new Map(), bytes: 0, swept: this.now() });
+          const state = this.stagedBlocks.get(account), staged = state.blobs.get(key), replaced = staged?.blocks.get(blockId);
+          if (!replaced && (staged?.blocks.size ?? 0) >= this.limits.uncommittedBlocksPerBlob) {
+            return sendXmlError(res, 409, 'BlockCountExceedsLimit', `The uncommitted block count cannot exceed the maximum limit of ${this.limits.uncommittedBlocksPerBlob} blocks.`, requestId);
+          }
+          const charge = block => Math.max(block.length, minimumBlockCharge);
+          const bytes = state.bytes - (replaced ? charge(replaced) : 0) + charge(body);
+          if (bytes > this.limits.uncommittedBytesPerAccount) return tooLarge(`The uncommitted blocks of this account would exceed the emulator limit of ${this.limits.uncommittedBytesPerAccount} bytes.`);
+          state.bytes = bytes;
+          if (staged) { staged.blocks.set(blockId, body); staged.touched = this.now(); }
+          else state.blobs.set(key, { blocks: new Map([[blockId, body]]), touched: this.now() });
+          return send(res, 201, '', { ...common, 'content-md5': blobContentMd5(body) });
+        }
+        const entries = parseBlockList(body.toString('utf8'), this.limits.blockListEntries);
+        if (!entries) return sendXmlError(res, 400, 'InvalidXmlDocument', 'XML specified is not syntactically valid.', requestId);
+        if (entries.tooLong) return sendXmlError(res, 400, 'BlockListTooLong', `The block list may not contain more than ${this.limits.blockListEntries} blocks.`, requestId);
+        const staged = this.stagedBlocks.get(account)?.blobs.get(key)?.blocks;
+        const committed = new Map();
+        let offset = 0, size = 0;
+        for (const block of existingBlob?.blocks ?? []) { if (!committed.has(block.id)) committed.set(block.id, existingBlob.body.subarray(offset, offset + block.size)); offset += block.size; }
+        const parts = [];
+        for (const entry of entries) {
+          const part = entry.source === 'Committed' ? committed.get(entry.id) : entry.source === 'Uncommitted' ? staged?.get(entry.id) : staged?.get(entry.id) ?? committed.get(entry.id);
+          if (!part) return sendXmlError(res, 400, 'InvalidBlockList', 'The specified block list is invalid.', requestId);
+          // A block may be listed many times, so the size is checked before anything is copied.
+          size += part.length;
+          if (size > this.limits.blobBytes) return tooLarge(`The committed blob would exceed the emulator limit of ${this.limits.blobBytes} bytes.`);
+          parts.push({ id: entry.id, part });
+        }
+        this.discardStagedBlocks(account, key);
+        publishBlob(account, key, {
+          ...(existingBlob && ['leased', 'breaking'].includes(leaseState(existingBlob)) ? { lease: existingBlob.lease } : {}),
+          blobName,
+          containerName,
+          metadata: Object.fromEntries(Object.entries(req.headers).filter(([name]) => name.startsWith('x-ms-meta-'))),
+          contentType: String(req.headers['x-ms-blob-content-type'] ?? 'application/octet-stream'),
+          httpHeaders: blobHttpHeaders(req.headers),
+          body: Buffer.concat(parts.map(item => item.part), size),
+          blocks: parts.map(item => ({ id: item.id, size: item.part.length })),
+          etag: `"0x${randomUUID().replaceAll('-', '')}"`,
+          lastModified: nowUtc(),
+        });
+        const stored = account.blobs.get(key);
+        this.onBlobEvent?.({ account, blob: stored, api: 'PutBlockList', requestId, clientRequestId: req.headers['x-ms-client-request-id'] });
+        return send(res, 201, '', { ...common, etag: stored.etag, 'last-modified': stored.lastModified, ...versionHeaders(stored, true) });
+      }
       if (comp) return sendXmlError(res, 501, 'NotImplemented', `Blob operation '${comp}' is not implemented.`, requestId);
       const leaseError = leaseGuard(existingBlob, req.headers, 'Blob', ['PUT', 'DELETE'].includes(req.method));
       if (leaseError) return sendXmlError(res, leaseError.status, leaseError.code, leaseError.message, requestId);
@@ -638,10 +860,12 @@ export class StorageDataPlaneRouter {
           containerName,
           metadata: Object.fromEntries(Object.entries(req.headers).filter(([name]) => name.startsWith('x-ms-meta-'))),
           contentType: String(req.headers['x-ms-blob-content-type'] ?? req.headers['content-type'] ?? 'application/octet-stream'),
+          httpHeaders: blobHttpHeaders(req.headers),
           body,
           etag: `"0x${randomUUID().replaceAll('-', '')}"`,
           lastModified: nowUtc(),
         });
+        this.discardStagedBlocks(account, key);
         this.onBlobEvent?.({ account, blob: account.blobs.get(key), api: 'PutBlob', requestId, clientRequestId: req.headers['x-ms-client-request-id'] });
         return send(res, 201, '', {
           etag: account.blobs.get(key).etag,
@@ -663,8 +887,11 @@ export class StorageDataPlaneRouter {
           for (const name of ['content-range']) if (range.headers[name]) res.setHeader(name, range.headers[name]);
           return sendXmlError(res, range.status, range.code, range.message, requestId);
         }
+        const { 'content-md5': storedMd5, ...httpHeaders } = blob.httpHeaders ?? {};
         return send(res, range.status, range.body, {
           ...range.headers,
+          ...httpHeaders,
+          ...(storedMd5 && range.status === 200 ? { 'content-md5': storedMd5 } : {}),
           'content-type': blob.contentType,
           etag: blob.etag,
           'last-modified': blob.lastModified,
@@ -683,6 +910,7 @@ export class StorageDataPlaneRouter {
           'last-modified': blob.lastModified,
           'content-length': String(blob.body.length),
           'content-md5': blobContentMd5(blob.body),
+          ...blob.httpHeaders,
           'x-ms-blob-type': 'BlockBlob',
           ...(selectedVersion === null ? leaseHeaders(blob) : {}), ...blob.metadata, ...versionHeaders(blob, selectedVersion !== null),
           'x-ms-request-id': requestId,
@@ -699,6 +927,7 @@ export class StorageDataPlaneRouter {
           if (!history.size) account.blobVersions.delete(key);
         } else {
           account.blobs.delete(key);
+          this.discardStagedBlocks(account, key);
           this.onBlobEvent?.({ account, blob, api: 'DeleteBlob', requestId, clientRequestId: req.headers['x-ms-client-request-id'] });
         }
         return send(res, 202, '', {
