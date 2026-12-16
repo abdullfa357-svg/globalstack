@@ -48,7 +48,7 @@ import {
   resourceListActionRoute,
   cognitiveServicesAccountListKeysRoute,
   searchServiceKeyRoute,
-  expandDeploymentTemplate,
+  expandDeploymentTemplate, suppliedParameters,
   evaluateArmValue,
   facadeOrigin,
   isCollectionRoute,
@@ -317,6 +317,8 @@ export function createArmRequestHandler({
   functionsRouter = null,
   searchRouter = null,
   appServiceRouter = null,
+  // The local Key Vault data plane, which holds the secrets a template parameter may refer to.
+  keyVaultRouter = null,
   // Opt-in caller authorization: { trusts } for workload tokens; the local token stays a subscription Owner.
   authorization = null,
   // Compute control plane shared with the instance metadata service, or a runtime for a new one.
@@ -702,6 +704,7 @@ export function createArmRequestHandler({
       body,
       apiVersion,
       capability,
+      recoverFailedProvisioning: true,
     });
     if (databricksManagedGroup) claimDatabricksManagedResourceGroup(store, databricksManagedGroup);
     // Asked only once the write has passed validation and is stored, so a rejected write uses up no fault.
@@ -779,6 +782,17 @@ export function createArmRequestHandler({
     };
   }
 
+  // The value of a Key Vault parameter reference, or null unless the vault is deployed here and holds the secret.
+  function secretReference(reference) {
+    const route = typeof reference?.keyVault?.id === 'string' ? providerRouteFromResourceId(reference.keyVault.id) : null;
+    const [collection, vaultName, ...rest] = route?.typePath.split('/') ?? [];
+    if (!route || route.scopeId || route.providerNamespace.toLowerCase() !== 'microsoft.keyvault' || collection?.toLowerCase() !== 'vaults' || rest.length
+      || typeof reference.secretName !== 'string' || !store.resources.has(reference.keyVault.id.replace(/\/+$/, '').toLowerCase())) return null;
+    const record = keyVaultRouter?.vaults.get(vaultName.toLowerCase())?.secrets.get(reference.secretName.toLowerCase());
+    const selected = reference.secretVersion ? record?.versions?.get(String(reference.secretVersion)) : record;
+    return selected && selected.attributes?.enabled !== false && typeof selected.value === 'string' ? selected.value : null;
+  }
+
   function applyDeployment({ subscriptionId, resourceGroupName, body, caller = null, origin = null, provisioningFault = null }) {
     body = withInlineTemplate(body);
     const template = body.properties?.template;
@@ -805,6 +819,7 @@ export function createArmRequestHandler({
       deploymentLocation: body.location,
       resourceGroupLocation: store.getResourceGroup(subscriptionId, resourceGroupName)?.location,
       resourceGroupLocations: Object.fromEntries(store.listResourceGroups(subscriptionId).map(group => [group.name.toLowerCase(), group.location])),
+      secretReference,
     });
     } catch (error) {
       return { status: error.status ?? 400, body: { error: {
@@ -813,9 +828,12 @@ export function createArmRequestHandler({
     }
     // The values the deployment ran with, so defaults such as utcNow() are reported as evaluated.
     const resolvedParameters = expanded.evaluationContext;
+    // A value read from Key Vault is reported as its reference, never as the secret.
+    const given = suppliedParameters(template, body.properties?.parameters ?? {});
     const responseParameters = Object.fromEntries(Object.entries(template.parameters ?? {}).map(([name, definition]) => [name, {
       type: definition.type[0].toUpperCase() + definition.type.slice(1),
-      ...(/^secure/i.test(definition.type) ? {} : { value: resolvedParameters[name] }),
+      ...(given[name]?.reference && !Object.hasOwn(given[name], 'value') ? { reference: given[name].reference }
+        : /^secure/i.test(definition.type) ? {} : { value: resolvedParameters[name] }),
     }]));
     const steps = [];
     const operationRecords = [];
@@ -872,6 +890,23 @@ export function createArmRequestHandler({
     }
     // Checks that run over a set of expanded operations before any of them is applied.
     function preflight(operations) {
+      // A template error in any resource is reported before the first resource is written.
+      const invalid = operations.find(operation => operation.kind === 'error');
+      if (invalid) return { status: invalid.status, body: { error: { code: invalid.code, message: invalid.message, details: [] } } };
+      for (const operation of operations) {
+        if (operation.kind !== 'resource' || operation.providerRoute.scopeId || operation.providerRoute.providerNamespace !== 'Microsoft.Storage'
+          || !/^storageAccounts\/[^/]*$/i.test(operation.providerRoute.typePath)) continue;
+        // The account checks a direct write makes need no stored state, so they run here. A body that reads a
+        // resource the deployment has yet to create is checked when it is written.
+        let evaluated;
+        try { evaluated = evaluateArmValue(operation.body, { ...operation.evaluationContext, __deferResourceReferences: false,
+          __resourceLookup: id => { const found = store.resources.get(String(id).toLowerCase()); return found ? structuredClone(found) : null; } }); }
+        catch { continue; }
+        const rejected = capturedProviderValidation({ method: 'PUT', resourceType: 'Microsoft.Storage/storageAccounts', body: evaluated ?? {}, providerRoute: operation.providerRoute });
+        if (rejected) return { status: 400, body: { error: { code: 'InvalidTemplateDeployment',
+          message: `The template deployment '${body.name ?? 'deployment'}' is not valid according to the validation procedure. See inner errors for details.`,
+          details: [rejected.body?.error ?? { code: 'InvalidRequestContent', message: 'The resource definition is not valid.' }] } } };
+      }
       for (const operation of operations) {
         if (operation.kind !== 'resource' || operation.providerRoute.providerNamespace !== 'Microsoft.App'
           || operation.providerRoute.typePath.split('/')[0] !== 'managedEnvironments'
