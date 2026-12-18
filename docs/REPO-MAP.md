@@ -547,6 +547,7 @@ flowchart TD
 - `scripts/e2e/second-container/terraform/terraform.rc`
 - `scripts/e2e/service-bus-python.py`
 - `scripts/evaluation/offline-install.sh`
+- `scripts/evaluation/parallel-arm.mjs`
 - `scripts/evaluation/sandbox-profile.mjs`
 - `scripts/evaluation/sandbox-workload.mjs`
 - `scripts/render/render-artifact-registry.mjs`
