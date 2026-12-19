@@ -1,3 +1,4 @@
+import { checkBridgePolicy } from './bridge-policy.mjs';
 import { internalBridgeArgs, workloadOwnerArgs } from './workload-owner.mjs';
 import { hostKeyVaultSetting, resolveNativeKeyVaultEndpoints, keyVaultHostMasterKeys } from './native-key-vault-endpoints.mjs';
 import { createFunctionsEgressResolver } from './functions-egress.mjs';
@@ -101,7 +102,7 @@ export function appServicePlatformSettings(resource) {
     WEBSITE_AUTH_ENCRYPTION_KEY: randomBytes(32).toString('hex').toUpperCase() };
 }
 
-export function createNativeFunctionsPlatform({ identityService, storageRouter, store, containerAppRouter, searchRouter, keyVaultRouter,
+export function createNativeFunctionsPlatform({ checkBridge = checkBridgePolicy, identityService, storageRouter, store, containerAppRouter, searchRouter, keyVaultRouter,
   containerAppEndpoints = [], blobEndpoints = [], searchEndpoints = [], keyVaultEndpoints = [], serviceBusEndpoints = [], serviceBusBackend = null, postgresBackend = null,
   durableTaskSchedulerEndpoints = [], durableTaskSchedulerBackend = null, appInsightsHandler = null, flow = null, observe = () => {},
   serviceEndpoints = [], tcpEndpoints = [], dockerWorkloads = dockerWorkloadsEnabled() }) {
@@ -178,7 +179,7 @@ export function createNativeFunctionsPlatform({ identityService, storageRouter, 
     }
     try {
       signal.throwIfAborted();
-      networkCreated = true;
+      await checkBridge();
       await exec('docker', ['network', 'create', ...internalBridgeArgs({ platform: true }), '--label', 'globalstack.managed=functions', ...workloadOwnerArgs(), name], { signal, timeout: 15000 });
       networkCreated = true;
       const network = JSON.parse((await exec('docker', ['network', 'inspect', name], { signal, timeout: 10000 })).stdout)[0];
