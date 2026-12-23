@@ -19,7 +19,7 @@ import { loopbackStorageSuffix, storageEndpointSuffix as configuredStorageEndpoi
 import { acceptsApiVersion, azureResourceType, validateAgainstProviderMetadata } from './provider-metadata.mjs';
 import { createArmResponseReplacer } from './arm-response.mjs';
 import { builtinRoleDefinition, listRoleDefinitions } from './builtin-role-definitions.mjs';
-import { accessPoliciesNotReadable, accessPoliciesOperationNotPermitted, deletedVaultConflict, deletedVaultResponse, softDeleteVault, updatedAccessPolicies } from './key-vault-management.mjs';
+import { accessPoliciesNotReadable, accessPoliciesOperationNotPermitted, deletedVaultConflict, deletedVaultResponse, softDeleteVault, updatedAccessPolicies, isVaultNameCheck, vaultNameAvailability } from './key-vault-management.mjs';
 import { validateStorageSystemSubscription, validateSystemTopic } from '../../core/src/event-grid-storage-contract.mjs';
 import { deterministicFunctionKey, deterministicHostKey } from '../../azure-data-plane/src/functions-router.mjs';
 import { compilePolicy, PolicyError, policyValidationError } from '../../azure-data-plane/src/apim-policy.mjs';
@@ -1454,6 +1454,11 @@ export function createArmRequestHandler({
             return sendError(res, 404, 'RoleDefinitionDoesNotExist', 'The requested role definition does not exist.');
           }
         }
+      }
+
+      if (method === 'POST' && isVaultNameCheck(rawSegments)) {
+        const result = vaultNameAvailability(store, await readBody(req), lowered[4] === 'checkmhsmnameavailability');
+        return sendJson(res, result.status, result.body);
       }
 
       const deletedVault = deletedVaultResponse({ store, method, segments: rawSegments, origin: facadeOrigin(req), apiVersion: url.searchParams.get('api-version') });
