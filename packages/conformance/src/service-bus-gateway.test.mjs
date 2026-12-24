@@ -94,7 +94,7 @@ test('native Azure SDK sends only after CBS authentication and backend acknowled
   t.after(() => rm(directory, { recursive: true, force: true }));
   const cert = join(directory, 'ca.pem'), key = join(directory, 'key.pem');
   await exec('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert,
-    '-days', '1', '-subj', `/CN=${hostname}`, '-addext', `subjectAltName=DNS:${hostname},IP:127.0.0.1`]);
+    '-days', '1', '-subj', `/CN=${hostname}`, '-addext', `subjectAltName=DNS:${hostname},DNS:localhost,IP:127.0.0.1`]);
   const sent = [], events = [];
   const official = process.env.GLOBALSTACK_SERVICEBUS_BACKEND === 'official'
     ? await createIsolatedServiceBusBackend({ directory, queues: ['document-failures'], dockerWorkloads: true }) : null;
@@ -130,7 +130,7 @@ try { await client.createSender(process.env.PROBE_QUEUE).sendMessages({body:{eve
 catch { console.log('rejected'); } finally { await client.close(); }`;
     const result = await exec(process.execPath, ['--input-type=module', '-e', source], {
       env: { ...process.env, NODE_EXTRA_CA_CERTS: cert, PROBE_TOKEN: token, PROBE_SAS: String(sas), PROBE_QUEUE: queueName,
-        PROBE_ENDPOINT: `sb://127.0.0.1:${gateway.port}` }, timeout: 9000, maxBuffer: 10000 });
+        PROBE_ENDPOINT: `sb://localhost:${gateway.port}` }, timeout: 9000, maxBuffer: 10000 });
     return result.stdout.trim();
   }
   assert.equal(await probe(await f.token()), 'accepted');
@@ -195,7 +195,7 @@ test('SDK live-link settlement distinguishes broker confirmation, failure and cu
   f.store.resources.get(f.roleId).properties.roleDefinitionId = `/subscriptions/${subscription}/providers/Microsoft.Authorization/roleDefinitions/${serviceBusRoles.receiver}`;
   const cert = join(directory, 'ca.pem'), key = join(directory, 'key.pem');
   await exec('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert,
-    '-days', '1', '-subj', `/CN=${hostname}`, '-addext', `subjectAltName=DNS:${hostname},IP:127.0.0.1`]);
+    '-days', '1', '-subj', `/CN=${hostname}`, '-addext', `subjectAltName=DNS:${hostname},DNS:localhost,IP:127.0.0.1`]);
   const { default: rhea } = await import('rhea');
   let backendMode, supplied, settled, closed;
   const operations = [];
@@ -236,7 +236,7 @@ console.log(JSON.stringify(result));`;
   for (const mode of ['confirmed', 'unconfirmed', 'revoked']) {
     backendMode = mode; supplied = false; settled = 0; closed = 0; f.store.resources.set(f.roleId, originalRole);
     const result = await exec(process.execPath, ['--input-type=module', '-e', source], {
-      env: { ...process.env, NODE_EXTRA_CA_CERTS: cert, PROBE_TOKEN: await f.token(), PROBE_ENDPOINT: `sb://127.0.0.1:${gateway.port}` },
+      env: { ...process.env, NODE_EXTRA_CA_CERTS: cert, PROBE_TOKEN: await f.token(), PROBE_ENDPOINT: `sb://localhost:${gateway.port}` },
       timeout: 12000, maxBuffer: 65536 });
     const actual = JSON.parse(result.stdout.trim());
     assert.equal(actual.received, true, `${mode}: SDK must receive the controlled message`);
@@ -260,7 +260,7 @@ try {
  console.log(JSON.stringify({partial:partial.length,empty:empty.length,elapsedMs:Date.now()-start}));
 }finally{await receiver.close();await client.close();}`;
   const batch = await exec(process.execPath, ['--input-type=module', '-e', partialSource], {
-    env: { ...process.env, NODE_EXTRA_CA_CERTS: cert, PROBE_TOKEN: await f.token(), PROBE_ENDPOINT: `sb://127.0.0.1:${gateway.port}` },
+    env: { ...process.env, NODE_EXTRA_CA_CERTS: cert, PROBE_TOKEN: await f.token(), PROBE_ENDPOINT: `sb://localhost:${gateway.port}` },
     timeout: 10000, maxBuffer: 65536 });
   const batchResult = JSON.parse(batch.stdout.trim());
   assert.equal(batchResult.partial, 1); assert.equal(batchResult.empty, 0);
@@ -275,7 +275,7 @@ test('one SDK connection can recycle more than sixteen sender and receiver links
   t.after(() => rm(directory, { recursive: true, force: true }));
   const cert = join(directory, 'ca.pem'), key = join(directory, 'key.pem');
   await exec('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert,
-    '-days', '1', '-subj', `/CN=${hostname}`, '-addext', `subjectAltName=DNS:${hostname},IP:127.0.0.1`]);
+    '-days', '1', '-subj', `/CN=${hostname}`, '-addext', `subjectAltName=DNS:${hostname},DNS:localhost,IP:127.0.0.1`]);
   const receiverRole = `${queueId}/providers/Microsoft.Authorization/roleAssignments/33333333-3333-4333-8333-333333333333`.toLowerCase();
   f.store.resources.set(receiverRole, { id: receiverRole, type: 'Microsoft.Authorization/roleAssignments',
     properties: { scope: queueId, principalId: principal,
@@ -300,7 +300,7 @@ catch {rejected=true;} finally {await Promise.allSettled(held.map(sender=>sender
 if(!rejected)throw Error('Simultaneous-link guard was bypassed');
 console.log('twenty-cycles-completed-and-active-limit-enforced'); } finally {await client.close();}`;
   const result = await exec(process.execPath, ['--input-type=module', '-e', source], {
-    env: { ...process.env, NODE_EXTRA_CA_CERTS: cert, PROBE_TOKEN: await f.token(), PROBE_ENDPOINT: `sb://127.0.0.1:${gateway.port}` },
+    env: { ...process.env, NODE_EXTRA_CA_CERTS: cert, PROBE_TOKEN: await f.token(), PROBE_ENDPOINT: `sb://localhost:${gateway.port}` },
     timeout: 40000, maxBuffer: 65536 });
   assert.equal(result.stdout.trim(), 'twenty-cycles-completed-and-active-limit-enforced');
   assert.ok(sent >= 20 && sent < 37);

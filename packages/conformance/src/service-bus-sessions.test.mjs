@@ -63,7 +63,7 @@ test('Azure SDK session receivers get ordered, exclusive, settled and dead-lette
   t.after(() => rm(directory, { recursive: true, force: true }));
   const cert = join(directory, 'ca.pem'), key = join(directory, 'key.pem');
   await exec('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert,
-    '-days', '1', '-subj', `/CN=${hostname}`, '-addext', `subjectAltName=DNS:${hostname},IP:127.0.0.1`]);
+    '-days', '1', '-subj', `/CN=${hostname}`, '-addext', `subjectAltName=DNS:${hostname},DNS:localhost,IP:127.0.0.1`]);
   const sessions = createServiceBusSessionStore();
   const gateway = await createServiceBusAmqpGateway({ store: resources, trusts: [trust], namespaceId, sessions,
     tls: { cert: await readFile(cert), key: await readFile(key) }, send: async () => { throw new Error('session queues bypass the backend'); } });
@@ -77,7 +77,7 @@ test('Azure SDK session receivers get ordered, exclusive, settled and dead-lette
     t.diagnostic('Python client settled the session message');
   }
   const { stdout } = await exec(process.execPath, [fileURLToPath(new URL('./service-bus-sessions-client.mjs', import.meta.url))], {
-    env: { ...process.env, NODE_EXTRA_CA_CERTS: cert, PROBE_TOKEN: token, PROBE_HOST: hostname, PROBE_ENDPOINT: `sb://127.0.0.1:${gateway.port}` },
+    env: { ...process.env, NODE_EXTRA_CA_CERTS: cert, PROBE_TOKEN: token, PROBE_HOST: hostname, PROBE_ENDPOINT: `sb://localhost:${gateway.port}` },
     timeout: 50000, maxBuffer: 100000 });
   const result = JSON.parse(stdout.trim().split('\n').at(-1));
   t.diagnostic(JSON.stringify(result));
