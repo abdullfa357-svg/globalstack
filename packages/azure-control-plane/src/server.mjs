@@ -1273,7 +1273,7 @@ export function createArmRequestHandler({
       if (String(output.type).toLowerCase() === 'string') output.type = 'String';
       if (String(output.type).toLowerCase() === 'array') output.type = 'Array';
     }
-    return { status: 201, body: saveDeployment({ outputs }) };
+    return { status: resourceGroupName && existingDeployment ? 200 : 201, body: saveDeployment({ outputs }) };
   }
 
   const issuedOperations = new Set();
